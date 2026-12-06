@@ -30,7 +30,9 @@ Created and maintained by **Raj Shekhar Yadav**
 ---
 
 ## Master Prompt
+```powershell
 Clone https://github.com/Rajshekharyadav/CU-Clipping.git, ensure Python and FFmpeg are installed, create `.venv` and install `requirements.txt`, then start `app.py` in the background (outside sandbox) and give me the local URL (http://127.0.0.1:8770).
+```
 
 ## Quick Start (Windows)
 
