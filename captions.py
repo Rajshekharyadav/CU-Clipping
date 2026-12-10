@@ -1,7 +1,7 @@
 """Independent word-timed ASR, editable transcript and styled ASS/SRT."""
 from pathlib import Path
 from translit import to_hinglish
-import json,os,threading,subprocess
+import json,os,threading,subprocess,wave
 MODELS={}
 ROMAN_PROMPT='Aaj hum GTA 6 ke baare mein baat karenge, yeh bahut mast hai. Kya haal hai bhai, chalo shuru karte hain. Matlab ekdum sahi hai, nahi yaar, bilkul.'
 DEVA_PROMPT='यह हिंदी और अंग्रेज़ी में गेमिंग वीडियो है। GTA, गेमप्ले, क्लिपिंग, वीडियो, टूल।'
@@ -85,6 +85,14 @@ def _turbo_spec():
 
 LOCK=threading.Lock()
 
+def _whisper_audio(path):
+    """Read the mono 16 kHz PCM file we just produced without a PyAV decode."""
+    import numpy as np
+    with wave.open(str(path),'rb') as audio:
+        if audio.getnchannels()!=1 or audio.getsampwidth()!=2 or audio.getframerate()!=16000:
+            raise ValueError('Expected 16 kHz mono PCM audio')
+        return np.frombuffer(audio.readframes(audio.getnframes()),dtype='<i2').astype(np.float32)/32768.0
+
 _CT2_OK=None
 def _ct2_available():
     """Probe ctranslate2 once with Windows critical-error popups suppressed so blocked/unsigned DLLs fall back cleanly."""
@@ -151,8 +159,10 @@ def transcribe(source,start,end,data,report=lambda message:None,language=None,mo
     cached=data/(key+'.words.json')
     if cached.exists():return json.loads(cached.read_text(encoding='utf-8'))
     with LOCK:
+        # Another export may have completed the same transcription while we waited.
+        if cached.exists():return json.loads(cached.read_text(encoding='utf-8'))
         audio=data/(key+'.wav')
-        subprocess.run(['ffmpeg','-y','-v','error','-ss',str(start),'-t',str(end-start),'-i',str(source),'-vn','-ac','1','-ar','16000',str(audio)],capture_output=True,check=True,timeout=300)
+        subprocess.run(['ffmpeg','-y','-v','error','-ss',str(start),'-t',str(end-start),'-i',str(source),'-vn','-ac','1','-ar','16000','-c:a','pcm_s16le',str(audio)],capture_output=True,check=True,timeout=300)
         try:
             if use_ct2:
                 from faster_whisper import WhisperModel
@@ -162,7 +172,7 @@ def transcribe(source,start,end,data,report=lambda message:None,language=None,mo
                 report('Transcribing selected clip locally')
                 # 'hinglish' = Hindi speech written in Roman letters (a Roman-script prompt steers Whisper to it)
                 prompt=DEVA_PROMPT if language in ('hi','hinglish') else None
-                segments,info=MODEL.transcribe(str(audio),beam_size=5,language=('hi' if language=='hinglish' else language) or None,initial_prompt=prompt,word_timestamps=True,vad_filter=True,condition_on_previous_text=False)
+                segments,info=MODEL.transcribe(_whisper_audio(audio),beam_size=5,language=('hi' if language=='hinglish' else language) or None,initial_prompt=prompt,word_timestamps=True,vad_filter=True,condition_on_previous_text=False)
                 words=[]
                 for segment in segments:
                     for w in segment.words or []:

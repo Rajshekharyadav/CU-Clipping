@@ -21,10 +21,15 @@ def prepare(url,job,data,probe,publish):
         except (OSError,ValueError):pass
     if cached:
         meta=probe(cached)
-        for i,fraction in enumerate((.08,.3,.6,.85)):
-            t=meta['duration']*fraction;out=folder/f'{i}.jpg'
+        def cached_frame(item):
+            i,fraction=item;t=meta['duration']*fraction;out=folder/f'{i}.jpg'
             subprocess.run(['ffmpeg','-y','-v','error','-ss',str(t),'-i',str(cached),'-frames:v','1','-vf','scale=960:-2',str(out)],capture_output=True,check=True,timeout=25)
-            ready(out,t,meta,'cached source frame')
+            return out,t
+        # Independent seeks can run together; publish in a stable frame order.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            frames_ready=pool.map(cached_frame,enumerate((.08,.3,.6,.85)))
+            for out,t in frames_ready:
+                ready(out,t,meta,'cached source frame')
         return
     with ytdl.YDL({'quiet':True,'no_warnings':True,'skip_download':True,'socket_timeout':12,'retries':1}) as y:
         info=y.extract_info(url,download=False)

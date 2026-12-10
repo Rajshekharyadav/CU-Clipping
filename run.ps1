@@ -1,6 +1,8 @@
-# DigiRG Cloud launcher (Windows). Creates .venv on first run, starts the app, opens the browser.
+# DigiRG Cloud launcher (Windows). Phone access is explicit and PIN protected.
+param([switch]$PhoneAccess)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
+if ($PhoneAccess) { $env:NEONCLIPPING_LAN = '1' }
 if (-not (Test-Path .venv/Scripts/python.exe)) {
     python -m venv .venv
     .venv/Scripts/python.exe -m pip install -r requirements.txt

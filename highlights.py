@@ -61,15 +61,26 @@ def _motion(source, duration, report):
 
 def _audio(source):
     cmd = ['ffmpeg', '-v', 'error', '-i', str(source), '-vn', '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1']
-    raw = subprocess.run(cmd, capture_output=True).stdout
-    x = np.frombuffer(raw[:len(raw) // 2 * 2], np.int16).astype(np.float32) / 32768
-    n = len(x) // 8000
-    if n == 0: return np.zeros(0), np.zeros(0)
-    x = x[:n * 8000].reshape(n, 8000)
-    rms = np.sqrt((x ** 2).mean(1))
-    spec = np.abs(np.fft.rfft(x * np.hanning(8000), axis=1)) ** 2          # 1 Hz bins
-    hf = spec[:, 2000:4000].sum(1) / (spec.sum(1) + 1e-9)
-    return rms, hf
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    rms, hf, pending = [], [], b''
+    window = np.hanning(8000)
+    try:
+        while True:
+            block = p.stdout.read(8000 * 2 * 30)
+            if not block: break
+            pending += block
+            n = len(pending) // 16000
+            if not n: continue
+            x = np.frombuffer(pending[:n * 16000], np.int16).astype(np.float32).reshape(n, 8000) / 32768
+            pending = pending[n * 16000:]
+            rms.extend(np.sqrt((x ** 2).mean(1)))
+            spec = np.abs(np.fft.rfft(x * window, axis=1)) ** 2
+            hf.extend(spec[:, 2000:4000].sum(1) / (spec.sum(1) + 1e-9))
+        p.wait()
+    finally:
+        if p.poll() is None: p.kill(); p.wait()
+        p.stdout.close()
+    return np.asarray(rms), np.asarray(hf)
 
 def _z(x, n, win=120):
     """Local z-score vs a rolling baseline, clipped to 0..1 (z of 3.5 = 1)."""
@@ -80,7 +91,27 @@ def _z(x, n, win=120):
     mu = np.convolve(y, k, 'same'); sd = np.sqrt(np.maximum(np.convolve(y * y, k, 'same') - mu * mu, 0)) + 1e-6
     return np.clip((y - mu) / sd / 3.5, 0, 1)
 
-def rank(source, duration, count=4, length=30, report=lambda seconds: None, motion_on=True, extra=None):
+def _disjoint_windows(signal, duration, length, count):
+    """Choose the highest-scoring set of fixed-length, non-overlapping windows."""
+    size=int(np.floor(duration));span=int(np.ceil(length))
+    if count<1 or span<1 or size<count*span:return []
+    scores=np.full((count+1,size+1),-np.inf);scores[0,:]=0
+    chosen=np.zeros((count+1,size+1),dtype=bool)
+    for k in range(1,count+1):
+        for end in range(1,size+1):
+            scores[k,end]=scores[k,end-1]
+            if end>=span:
+                start=end-span;center=min(len(signal)-1,int(start+length*.4))
+                value=scores[k-1,start]+float(signal[center])
+                if value>scores[k,end]:scores[k,end]=value;chosen[k,end]=True
+    windows=[];end=size
+    for k in range(count,0,-1):
+        while end>0 and not chosen[k,end]:end-=1
+        if end<span:return []
+        start=end-span;windows.append((float(start),min(len(signal)-1,int(start+length*.4))));end=start
+    return sorted(windows,key=lambda item:float(signal[item[1]]),reverse=True)
+
+def rank(source, duration, count=4, length=30, report=lambda seconds: None, motion_on=True, extra=None, ensure_count=False):
     with ThreadPoolExecutor(max_workers=2) as pool:
         m = pool.submit(_motion, source, duration, report) if motion_on else pool.submit(lambda: (np.zeros(0), np.zeros(0))); a = pool.submit(_audio, source)
         (flow, cuts), (rms, hf) = m.result(), a.result()
@@ -95,12 +126,14 @@ def rank(source, duration, count=4, length=30, report=lambda seconds: None, moti
         sig = .75 * sig + .25 * e
     width = min(n, 7); smooth = np.convolve(sig, np.ones(width) / width, 'same')
     length = min(float(length), duration); clips = []
-    for center in np.argsort(smooth)[::-1]:
-        start = max(0, min(float(center) - length * .4, duration - length)); end = min(duration, start + length)
+    selected=_disjoint_windows(smooth,duration,length,count) if ensure_count else []
+    centers=selected if selected else [(None,center) for center in np.argsort(smooth)[::-1]]
+    for fixed_start,center in centers:
+        start = fixed_start if fixed_start is not None else max(0, min(float(center) - length * .4, duration - length)); end = min(duration, start + length)
         if any(min(end, c['end']) - max(start, c['start']) > 0 for c in clips): continue
         parts = {'motion': motion, 'audio jump': loud, 'shouting': shout, 'cuts': cut}
         lo, hi = int(start), max(int(start) + 1, int(end))
-        top = sorted(parts, key=lambda k: -parts[k][int(center) - 3:int(center) + 4].mean() if len(parts[k]) else 0)[:2]
+        top = sorted(parts, key=lambda k: -parts[k][max(0,int(center) - 3):int(center) + 4].mean() if len(parts[k]) else 0)[:2]
         clips.append({'start': round(start, 2), 'end': round(end, 2), 'title': f'Activity highlight {len(clips) + 1}',
                       'score': round(float(smooth[center]) * 100 / max(float(smooth.max()), 1e-6)),
                       'reason': 'Peak: ' + ' + '.join(top), 'status': 'done',

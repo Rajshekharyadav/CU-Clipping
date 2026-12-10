@@ -52,6 +52,8 @@ python -m venv .venv
 
 Then open **http://127.0.0.1:8770** in your browser.
 
+To use the phone remote, stop the app and run `.\run.ps1 -PhoneAccess` on the PC. Open the phone address and enter the PIN displayed in the app. Phone access exposes the app to the local network, so enable it only on a network you trust. The installed version also provides a “DigiRGCloud (phone access)” shortcut.
+
 ---
 
 ## License

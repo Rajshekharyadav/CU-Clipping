@@ -3,6 +3,13 @@ import json, subprocess, uuid, threading, shutil
 import sys
 import time
 import os
+from collections import OrderedDict
+# Make the project-local FFmpeg available to every video-processing subprocess.
+_root=Path(__file__).resolve().parent
+for _ffprobe in (_root/'.tools'/'ffmpeg').glob('*/bin/ffprobe.exe'):
+ if (_ffprobe.parent/'ffmpeg.exe').is_file():
+  os.environ['PATH']=str(_ffprobe.parent)+os.pathsep+os.environ.get('PATH','')
+  break
 import ytdl      # first: keeps yt-dlp fresh before it is imported, and handles YouTube's bot check
 import report    # local error log + "Report a problem"
 import encoders  # picks NVENC / VideoToolbox / x264 by what works on this computer
@@ -20,14 +27,53 @@ import brands
 import hooks
 import curation
 import facecam_detect
+import render_progress
 ROOT=Path(__file__).resolve().parent
 DATA=Path(os.environ.get('NEONCLIPPING_DATA_DIR',str(ROOT/'data'))).resolve();DATA.mkdir(parents=True,exist_ok=True)
 app=FastAPI()
 state={}
+# A video can remain open briefly while the browser finishes a ranged /media
+# response.  Windows does not allow moving an open file, so remember clips that
+# have been removed from the library but whose video is waiting to be moved.
+pending_deletes=set()
+pending_deletes_lock=threading.Lock()
+
+def deletion_pending(clip_id):
+ with pending_deletes_lock:
+  if clip_id in pending_deletes:return True
+ # Preserve the "deleted" state if the server restarts before Windows releases
+ # the video handle.
+ return any((folder/'.pending').is_file() and (folder/'.pending').read_text(encoding='utf-8',errors='ignore')==clip_id
+            for folder in (DATA/'deleted-clips').glob('*') if folder.is_dir())
+
+def finish_locked_delete(clip_id,source,trash):
+ """Move a video after its active browser stream has released the file."""
+ try:
+  for _ in range(60):
+   try:
+    if source.exists():source.replace(trash/source.name)
+    (trash/'.pending').unlink(missing_ok=True)
+    return
+   except PermissionError:
+    time.sleep(1)
+  report.log_error('delete',f'Video still locked; will retry after restart: {source}')
+ finally:
+  with pending_deletes_lock:pending_deletes.discard(clip_id)
+probe_cache=OrderedDict()
+probe_lock=threading.Lock()
 def probe(p):
+ p=Path(p).resolve();stat=p.stat();key=(str(p),stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns,stat.st_ino)
+ with probe_lock:
+  cached=probe_cache.get(key)
+  if cached is not None:
+   probe_cache.move_to_end(key);return dict(cached)
  r=subprocess.run(['ffprobe','-v','error','-show_streams','-show_format','-of','json',str(p)],capture_output=True,text=True,check=True)
  j=json.loads(r.stdout);v=next(x for x in j['streams'] if x['codec_type']=='video')
- return {'w':v['width'],'h':v['height'],'duration':float(j['format']['duration'])}
+ result={'w':v['width'],'h':v['height'],'duration':float(j['format']['duration'])}
+ with probe_lock:
+  probe_cache[key]=result;probe_cache.move_to_end(key)
+  while len(probe_cache)>128:probe_cache.popitem(last=False)
+ return dict(result)
 @app.get('/')
 def home():
  html=(ROOT/'index.html').read_text(encoding='utf-8').replace('</body>','<script src="/assets/home.js?v=20261206"></script></body>')
@@ -52,6 +98,7 @@ async def upload(file:UploadFile=File(...)):
 @app.get('/media/{id}')
 def media(id:str):
  if not id.isalnum():raise HTTPException(404)
+ if deletion_pending(id):raise HTTPException(404)
  p=DATA/(id+'.mp4')
  if not p.exists():raise HTTPException(404)
  return FileResponse(p,media_type='video/mp4')
@@ -60,6 +107,8 @@ def favicon():
  return FileResponse(ROOT/'favicon.ico',media_type='image/x-icon',headers={'Cache-Control':'no-store, max-age=0'})
 @app.get('/assets/{name}')
 def assets(name:str):
+ if name in ('demo.mp4','demo-poster.jpg'):
+  return FileResponse(ROOT/'docs'/name,headers={'Cache-Control':'public, max-age=3600'})
  if name not in ('app.js','style.css','extras.js','transcripts.js','vision.js','report.js','home.js','bg-studio.jpg','bg-hero.jpg','bg-studio-light.jpg','bg-hero-light.jpg','logo.png','favicon.png','favicon.ico'):raise HTTPException(404)
  return FileResponse(ROOT/name,headers={'Cache-Control':'no-store, max-age=0'})
 @app.get('/text/{id}/{kind}')
@@ -80,6 +129,37 @@ def library():
     records.append({'id':f.stem,'title':j.get('settings',{}).get('title') or 'DigiRG Cloud clip','created':f.stat().st_mtime,'meta':result.get('meta',{}),'settings':j.get('settings',{}),'srt':bool(result.get('srt')) and (DATA/(f.stem+'.srt')).exists(),**app.reedit_metadata(f.stem,j,groups)})
   except (ValueError,OSError):pass
  return sorted(records,key=lambda j:j['created'],reverse=True)
+
+@app.post('/clips/{clip_id}/delete')
+def delete_clip(clip_id:str):
+ if not clip_id.isalnum():raise HTTPException(404,'Clip not found')
+ # Resolve stale cards to their latest edited export. Source uploads are not library records.
+ from reedit import latest_file, read_record
+ clip_id=latest_file(DATA,clip_id)
+ read_record(DATA,clip_id)
+ if not (DATA/(clip_id+'.mp4')).is_file():raise HTTPException(404,'Clip not found')
+ trash=DATA/'deleted-clips'/str(uuid.uuid4().hex)
+ trash.mkdir(parents=True,exist_ok=False)
+ moved=[]
+ try:
+  # Move the record first so the library is updated even if an in-flight video
+  # response temporarily locks the .mp4 on Windows.
+  for suffix in ('.json','.srt','.ass','.vtt','.words.json'):
+   source=DATA/(clip_id+suffix)
+   if source.is_file():
+    source.replace(trash/source.name);moved.append(source.name)
+  source=DATA/(clip_id+'.mp4')
+  try:
+   source.replace(trash/source.name)
+  except PermissionError:
+   (trash/'.pending').write_text(clip_id,encoding='utf-8')
+   with pending_deletes_lock:pending_deletes.add(clip_id)
+   threading.Thread(target=finish_locked_delete,args=(clip_id,source,trash),daemon=True).start()
+ except OSError as e:
+  for name in reversed(moved):
+   (trash/name).replace(DATA/name)
+  raise HTTPException(500,'Could not delete clip: '+str(e))
+ return {'deleted':clip_id}
 
 def source_range(b):
  id=str(b.get('id',''))
@@ -106,6 +186,10 @@ def caption_job(b:dict):
 
 @app.post('/export')
 def export(b:dict):
+ return start_export(b)
+
+export_recovery_lock=threading.Lock()
+def start_export(b:dict,job_id=None):
  id,src,m,start,end=source_range(b)
  layout=b.get('layout','stack')
  if layout not in {x[0] for x in CATALOG}:raise HTTPException(400,'Choose a valid layout.')
@@ -135,7 +219,8 @@ def export(b:dict):
  except (ValueError,TypeError,OverflowError) as e:raise HTTPException(400,str(e))
  try:plan=styling.plan(b,DATA)
  except ValueError as e:raise HTTPException(400,str(e))
- job=uuid.uuid4().hex;out=DATA/(job+'.mp4');state[job]={'status':'running','message':'Preparing export'}
+ job=job_id or uuid.uuid4().hex;out=DATA/(job+'.mp4')
+ app.neon['save'](job,{'id':job,'kind':'export','status':'running','message':'Preparing export','recovery_settings':b,'error':''})
  def work():
   try:
    words=[]
@@ -149,25 +234,53 @@ def export(b:dict):
    if plan:plan.data=DATA;plan.job=job;g2=plan.graph(graph,src,width,height,dur)
    placement=text_positions(layout,top,position,width,height);hook_y=placement['hook_y'];caption_pos=placement['caption_y'];hook_text=str(b.get('hook',''))
    if plan and plan.template!='none':caption_pos=plan.template_caption_y;hook_text=''
-   ass,srt=write_captions(words,style,DATA,job,hook_text,caption_pos,hook_y,width,height,b.get('caption_anim') or 'highlight',b)
-   if words:
-    (DATA/(job+'.vtt')).write_text(subtitles.write_track(subtitles.parse_track((DATA/srt).read_text(encoding='utf-8'),allow_overlap=True),'vtt',allow_overlap=True),encoding='utf-8')
-   if plan:styling.append_ass(DATA/ass,plan,dur)
-   fc=g2+f';[base]ass={ass}[v]'
+   # Avoid running libass over every frame when there is no text or style overlay.
+   if words or hook_text or plan:
+    ass,srt=write_captions(words,style,DATA,job,hook_text,caption_pos,hook_y,width,height,b.get('caption_anim') or 'highlight',b)
+    if words:
+     (DATA/(job+'.vtt')).write_text(subtitles.write_track(subtitles.parse_track((DATA/srt).read_text(encoding='utf-8'),allow_overlap=True),'vtt',allow_overlap=True),encoding='utf-8')
+    if plan:styling.append_ass(DATA/ass,plan,dur)
+    fc=g2+f';[base]ass={ass}[v]'
+   else:
+    srt=None;fc=g2+';[base]null[v]'
    af,amap=plan.audio(dur) if plan else (None,None)
    if af:fc+=';'+af
    state[job].update(message='Rendering vertical clip with '+style+' captions' if words else 'Rendering vertical clip')
    base=['ffmpeg','-y','-v','error','-ss',str(start),'-t',str(end-start),'-i',str(src),*(plan.inputs if plan else []),'-filter_complex',fc,'-map','[v]','-map',amap or '0:a?','-t',str(dur),'-c:a','aac','-b:a','160k','-movflags','+faststart']
    if fps:base+=['-r',str(fps),'-fps_mode','cfr']
-   for encoder in encoders.h264(cq=20,x264_preset='fast',nv_preset='p5'):
-    r=subprocess.run(base+encoder+['-pix_fmt','yuv420p',str(out)],capture_output=True,text=True,cwd=str(DATA))
+   for encoder in encoders.h264(cq=20,x264_preset='veryfast',nv_preset='p4'):
+    state[job].update(progress=0.0)
+    r=render_progress.render(base+encoder+['-pix_fmt','yuv420p',str(out)],dur,DATA,lambda p:state[job].update(progress=p))
     if r.returncode==0:break
-   if r.returncode:raise RuntimeError(r.stderr[-900:])
-   finished={'status':'done','file':job,'meta':probe(out),'encoder':encoder[1],'caption_words':len(words),'srt':f'/text/{job}/srt' if words else None}
-   (DATA/(job+'.json')).write_text(json.dumps({'source':id,'settings':{**b,'words':words},'result':finished},indent=2),encoding='utf-8')
-   state[job]=finished
-  except Exception as e:state[job]={'status':'error','error':str(e)}
+   if r.returncode:raise RuntimeError(r.stderr[-900:] or f'Video encoder stopped unexpectedly (exit code {r.returncode}). Please retry.')
+   finished={'status':'done','progress':1.0,'file':job,'meta':probe(out),'encoder':encoder[1],'caption_words':len(words),'srt':f'/text/{job}/srt' if words else None}
+   record_path=DATA/(job+'.json');record_tmp=DATA/(job+'.json.tmp')
+   record_tmp.write_text(json.dumps({'source':id,'settings':{**b,'words':words},'result':finished},indent=2),encoding='utf-8');record_tmp.replace(record_path)
+   app.neon['save'](job,finished)
+  except Exception as e:app.neon['save'](job,{'status':'error','error':str(e)})
  threading.Thread(target=work,daemon=True).start();return {'job':job}
+
+@app.get('/exports/recoverable')
+def recoverable_exports():
+ return [{'id':job,'kind':record.get('kind'),'status':record.get('status'),'completed':len(record.get('clips',[])),
+          'total':record.get('total',1),'error':record.get('error','')}
+         for job,record in list(state.items()) if record.get('status') in ('interrupted','error') and
+         ((record.get('kind')=='reedit' and record.get('recovery_items')) or
+          (record.get('kind')=='export' and record.get('recovery_settings') and not record['recovery_settings'].get('_reedit_recovery')))]
+
+@app.post('/exports/{job}/retry')
+def retry_export(job:str):
+ with export_recovery_lock:
+  record=state.get(job,{})
+  if record.get('kind')!='export' or not isinstance(record.get('recovery_settings'),dict):raise HTTPException(404,'Recoverable export not found.')
+  if record.get('status') not in ('error','interrupted'):raise HTTPException(409,'This export is not waiting for retry.')
+  # If the process stopped after committing the record, do not render it again.
+  try:
+   saved=json.loads((DATA/(job+'.json')).read_text(encoding='utf-8'))
+   if saved.get('result',{}).get('status')=='done' and (DATA/(job+'.mp4')).is_file():
+    app.neon['save'](job,saved['result']);return {'job':job}
+  except (OSError,ValueError,AttributeError):pass
+  return start_export(record['recovery_settings'],job)
 try:LIVE_AUTO_HOURS=max(.25,float(os.environ.get('NEONCLIPPING_LIVE_AUTO_HOURS','3')))   # unattended creator-watch sessions stop after this many hours
 except ValueError:LIVE_AUTO_HOURS=3.0
 PAD=4.0         # seconds fetched before a section: yt-dlp cuts on a keyframe, export trims exactly
@@ -390,8 +503,12 @@ def make(b:dict):
      body['words']=ws
      save(job,{'caption_source':'YouTube captions' if url else 'Saved full-source transcript'})
     ej=export(body)['job']
-    while state.get(ej,{}).get('status')=='running':time.sleep(.7)
+    while state.get(ej,{}).get('status')=='running':
+     child=state.get(ej,{});part=child.get('progress')
+     if isinstance(part,(int,float)) and math.isfinite(part):state[job].update(progress=.6+.4*(i+max(0,min(.99,part)))/len(found),stage=f'Rendering clip {i+1}/{len(found)}')
+     time.sleep(.7)
     r=state[ej]
+    if r.get('status')!='done':raise RuntimeError(f"Clip {i+1} export failed: {r.get('error','Unknown export error')}")
     done.append({'viral':min(99,c['score']),'axes':axes(c.get('features') or {}),'file':ej,'start':c['start'],'end':c['end'],'title':c.get('title') or 'Clip %d'%(i+1),'hook':c.get('hook',''),'score':c['score'],'reason':c.get('reason',''),
                  'error':r.get('error'),'srt':r.get('srt'),'visual_review':c.get('visual_review')})
     save(job,{'clips':list(done),'stage':f'Rendered {i+1}/{len(found)}','progress':.6+.4*(i+1)/len(found)})
@@ -407,25 +524,30 @@ def live_render(sess,start,dur,why,chat_feature):
  o=sess.opts;name=uuid.uuid4().hex;out=DATA/(name+'.mp4');T={};_t=time.time()
  def lap(k):
   nonlocal _t;T[k]=round(time.time()-_t,1);_t=time.time()
- for enc in encoders.h264(cq=21,x264_preset='veryfast',nv_preset='p4'):
+ for enc in encoders.h264(cq=16,x264_preset='ultrafast',nv_preset='p1'):
   r=subprocess.run(['ffmpeg','-y','-v','error','-ss',f'{start:.2f}','-i',str(sess.rec),'-t',f'{dur:.2f}',*enc,'-c:a','aac','-b:a','160k',str(out)],capture_output=True,text=True)
   if r.returncode==0 and out.exists() and out.stat().st_size>10000:break
  else:raise RuntimeError('Could not cut the clip from the recording: '+r.stderr[-150:])
  real=_dur(out);lap('cut')
  lang=o.get('language') or None;want_caps=o.get('captions',True) is not False
+ caption_warning=None
  if want_caps:
-  res=transcribe(out,0,real,DATA,lambda m:None,('hinglish' if lang=='hinglish' else lang),'base')
-  words=res['words']
-  if res.get('language')=='hi' and lang in (None,'hinglish'):
-   words=[dict(w,text=to_hinglish(w['text'])) for w in words]
+  try:
+   res=transcribe(out,0,real,DATA,lambda m:None,('hinglish' if lang=='hinglish' else lang),'base')
+   words=res['words']
+   if res.get('language')=='hi' and lang in (None,'hinglish'):
+    words=[dict(w,text=to_hinglish(w['text'])) for w in words]
+  except Exception as e:
+   words=[];want_caps=False;caption_warning='Captions unavailable: '+str(e)[-160:]
  else:words=[]
  text=' '.join(w['text'] for w in words);lap('captions')
  title,hook,llm='Live clip','',None
  try:
   import smart
-  m=smart._model()
-  if m and len(text.split())>=4:
-   sc,t,h=smart._ask(m,text);title,hook,llm=t or title,h,sc/10
+  if len(text.split())>=4:
+   m=smart._model()
+   if m:
+    sc,t,h=smart._ask(m,text);title,hook,llm=t or title,h,sc/10
  except Exception:pass
  loud=None
  try:
@@ -438,7 +560,7 @@ def live_render(sess,start,dur,why,chat_feature):
  hm=o.get('hook_mode','ai');stream_title=str(sess.state.get('title') or '')
  if hm=='title' and stream_title:hook=stream_title[:70]
  elif hm=='custom' and o.get('hook_text'):hook=str(o['hook_text'])[:70]
- feats={'chat':chat_feature,'words':excite.window_score(words,real),'llm':llm,'loud':loud}
+ feats={'chat':chat_feature,'words':excite.window_score(words,real) if words else None,'llm':llm,'loud':loud}
  W=learn.load_weights(DATA);viral=min(99,round(100*learn.score(feats,W)))
  body={'id':name,'start':0,'end':real,'layout':o.get('layout','blur'),'captions':want_caps,'caption_style':o.get('caption_style','gta'),'language':None,'hook':hook,
        'aspect':o.get('aspect','vertical'),'resolution':o.get('resolution',1080),'fps':o.get('fps',0),'title':title,'post_caption':title,'cam':o['cam'],'game':o['game'],'top':o.get('top',.32),'words':words,'features':feats,'weights_used':W,'creator':o.get('creator')}
@@ -450,7 +572,7 @@ def live_render(sess,start,dur,why,chat_feature):
  r=state[ej]
  if r.get('error'):raise RuntimeError(r['error'])
  lap('render')
- return {'secs':T,'file':ej,'title':title,'hook':hook,'why':why,'viral':viral,'axes':axes(feats),'at':int(sess.now()),'reason':why,'start':round(start),'end':round(start+real)}
+ return {'secs':T,'file':ej,'title':title,'hook':hook,'why':why,'viral':viral,'axes':axes(feats),'at':int(sess.now()),'reason':why,'start':round(start),'end':round(start+real),'caption_warning':caption_warning}
 
 def start_live(target,opts,creator=None,before=24,after=14):
  """Start one live-clipping session (used by the Live panel and by the creator watcher). Only one runs at a time."""
@@ -459,12 +581,15 @@ def start_live(target,opts,creator=None,before=24,after=14):
   if s_.state['status'] in ('starting','recording'):raise RuntimeError('A live session is already running. Stop it first.')
  sess=live_session.LiveSession(target,DATA,live_render,before,after)
  sess.creator=creator;sess.auto=bool(creator);sess.max_seconds=LIVE_AUTO_HOURS*3600 if creator else None
+ sess.auto_highlights=opts.get('auto_highlights') is True
+ sess.highlight_selector=lambda path,elapsed:select_live_highlights(sess,path,elapsed)
  sess.opts={'layout':opts.get('layout','blur'),'caption_style':opts.get('caption_style','gta'),'language':opts.get('language') or None,
             'cam':opts.get('cam') or {'x':0,'y':0,'w':.25,'h':.3},'game':opts.get('game') or {'x':.25,'y':0,'w':.75,'h':1},
             'aspect':opts.get('aspect','vertical'),'resolution':opts.get('resolution',1080),'fps':opts.get('fps',0),'top':opts.get('top') if isinstance(opts.get('top'),(int,float)) else .32,'creator':creator,
             'captions':opts.get('captions',True) is not False,'hook_mode':opts.get('hook_mode') if opts.get('hook_mode') in ('ai','title','custom') else 'ai','hook_text':str(opts.get('hook_text') or '')[:70]}
  for k in styling.KEYS+brands.KEYS+hooks.KEYS:
   if opts.get(k) not in (None,''):sess.opts[k]=opts[k]
+ sess._set(captions=sess.opts['captions'],auto_highlights=sess.auto_highlights)
  LIVE[sess.id]=sess;sess.start();return sess.id
 
 @app.post('/live/start')
@@ -494,9 +619,25 @@ def live_clip_now(lid:str,b:dict=None):
  if lid not in LIVE:raise HTTPException(404,'Live session not found.')
  try:secs=max(5,min(60,int((b or {}).get('seconds',30))))
  except (TypeError,ValueError):raise HTTPException(400,'seconds must be a number.')
- try:LIVE[lid].clip_now(secs)
+ try:actual=LIVE[lid].clip_now(secs)
  except RuntimeError as e:raise HTTPException(400,str(e))
- return {'ok':True}
+ return {'ok':True,'seconds':round(actual,1)}
+
+@app.post('/live/{lid}/highlights')
+def live_highlights(lid:str):
+ if lid not in LIVE:raise HTTPException(404,'Live session not found.')
+ try:return LIVE[lid].find_highlights(LIVE[lid].highlight_selector or (lambda path,elapsed:select_live_highlights(LIVE[lid],path,elapsed)))
+ except RuntimeError as e:raise HTTPException(400,str(e))
+
+def select_live_highlights(session,path,elapsed):
+ from highlights import rank
+ # A current stream segment may still be in flight.
+ duration=min(elapsed,_dur(path))
+ if duration<60:raise RuntimeError('Not enough recorded footage yet. Waiting for more of the stream.')
+ length=min(30,max(15,int(duration//4)))
+ def progress(seconds):
+  session._set(highlights={'status':'running','stage':f'Scanning recorded video: {min(100,int(100*seconds/max(duration,1)))}%','completed':0,'target':4})
+ return rank(path,duration,count=4,length=length,report=progress,motion_on=True,ensure_count=True)
 
 @app.post('/live/{lid}/stop')
 def live_stop(lid:str):
@@ -591,4 +732,12 @@ if __name__=='__main__':
  lan=os.environ.get('NEONCLIPPING_LAN')=='1'      # phone remote: listen on the home network (PIN required, see phone.py); default is this PC only
  if lan:
   import phone as _ph;print('Phone access ON. Open one of these on your phone (same Wi-Fi):',', '.join(f"http://{ip}:{os.environ.get('NEONCLIPPING_PORT','8770')}/m" for ip in _ph.lan_ips()) or '(no Wi-Fi address found)')
- uvicorn.run(app,host='0.0.0.0' if lan else '127.0.0.1',port=int(os.environ.get('NEONCLIPPING_PORT','8770')))
+ host='0.0.0.0' if lan else '127.0.0.1';port=int(os.environ.get('NEONCLIPPING_PORT','8770'))
+ if sys.platform=='win32':
+  # Python's Proactor transport can raise WinError 10054 during shutdown
+  # when a browser cancels a video range request. The selector transport closes
+  # those sockets cleanly. All app subprocesses use synchronous workers.
+  import asyncio
+  asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+  asyncio.run(uvicorn.Server(uvicorn.Config(app,host=host,port=port)).serve())
+ else:uvicorn.run(app,host=host,port=port)

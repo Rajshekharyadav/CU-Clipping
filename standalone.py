@@ -6,6 +6,8 @@ import threading
 import shutil
 import time
 import subprocess
+import math
+from contextlib import contextmanager
 import ytdl
 import yt_dlp
 from fastapi import HTTPException
@@ -34,6 +36,21 @@ def allowed(url):
 
 def attach(app,DATA,state,probe):
     lock=threading.Lock()
+    downloads_lock=threading.Lock()
+    downloads={}
+    @contextmanager
+    def one_download(url,height):
+        # Concurrent requests for the same source share the first completed download.
+        key=(url,height)
+        with downloads_lock:
+            entry=downloads.setdefault(key,{'lock':threading.Lock(),'users':0})
+            entry['users']+=1
+        try:
+            with entry['lock']:yield
+        finally:
+            with downloads_lock:
+                entry['users']-=1
+                if not entry['users']:downloads.pop(key,None)
     def save(job,record):
         with lock:
             record={**state.get(job,{}),**record}
@@ -44,7 +61,9 @@ def attach(app,DATA,state,probe):
         try:
             record=json.loads(f.read_text(encoding='utf-8'));job=f.name.split('.')[0]
             if record.get('status') in ('running','queued'):
-                record.update(status='error',error='Studio restarted during processing. Please retry.')
+                if record.get('kind') in ('export','reedit') and (record.get('recovery_settings') or record.get('recovery_items')):
+                    record.update(status='interrupted',error='Studio restarted during export. Retry to resume.')
+                else:record.update(status='error',error='Studio restarted during processing. Please retry.')
             state[job]=record
         except (ValueError,OSError):pass
     def source_path(id):
@@ -54,6 +73,10 @@ def attach(app,DATA,state,probe):
         return p
     def download(url,job,height=DEFAULT_SOURCE_HEIGHT):
         height=source_height(height)
+        with one_download(url,height):
+            return download_once(url,job,height)
+
+    def download_once(url,job,height):
         # Reuse only this app's own import cache, and only if it was fetched at this quality or better (old caches were 720p).
         for f in DATA.glob('*.request.json'):
             try:
@@ -72,9 +95,10 @@ def attach(app,DATA,state,probe):
             elif event.get('status')=='finished':state[job].update(message='Merging source video',stage='Merging source video')
         options={'noplaylist':True,'format':source_format(height),
                  'outtmpl':str(directory/'source.%(ext)s'),'merge_output_format':'mp4','socket_timeout':15,'retries':2,'fragment_retries':2,
-                 'extractor_retries':1,'progress_hooks':[progress],'quiet':True,'no_warnings':True}
+                 'extractor_retries':1,'concurrent_fragment_downloads':8,'progress_hooks':[progress],'quiet':True,'no_warnings':True}
         with ytdl.YDL(options) as downloader:downloader.download([url])
-        src=next((p for p in directory.iterdir() if p.suffix in ('.mp4','.mkv','.webm')),None)
+        # Prefer yt-dlp's merged output over any leftover separate stream files.
+        src=next((directory/('source'+ext) for ext in ('.mp4','.mkv','.webm') if (directory/('source'+ext)).is_file()),None)
         if src is None:raise RuntimeError('Download produced no playable file. Upload the original MP4 instead.')
         if src.suffix=='.mp4':shutil.move(str(src),str(target))
         else:
@@ -106,6 +130,7 @@ def attach(app,DATA,state,probe):
     def import_link(body:dict):
         url,_=new_source(body)
         if not url:raise HTTPException(400,'Paste a video link.')
+        height=source_height(body.get('source_height'))
         job=uuid.uuid4().hex;save(job,{'status':'running','stage':'Import starting','message':'Getting preview frames; download runs in background','preview_status':'loading','url':url})
         def preview_work():
             try:prepare(url,job,DATA,probe,lambda fields:save(job,fields))
@@ -113,7 +138,7 @@ def attach(app,DATA,state,probe):
         threading.Thread(target=preview_work,daemon=True).start()
         def work():
             try:
-                id,p=download(url,job);save(job,{'status':'done','id':id,**probe(p)})
+                id,p=download(url,job,height);save(job,{'status':'done','id':id,**probe(p)})
             except Exception as error:save(job,{'status':'error','error':'Import failed. Try the original MP4. '+str(error)[-500:]})
         threading.Thread(target=work,daemon=True).start();return {'job':job}
 
@@ -151,7 +176,32 @@ def attach(app,DATA,state,probe):
         return state[job]
 
     @app.get('/highlights')
-    def highlights():return [dict(record,job=record['id']) for record in list(state.values()) if record.get('status')=='done' and record.get('clips')]
+    def highlights():
+        records=[dict(record,job=job) for job,record in list(state.items()) if record.get('status')=='done' and record.get('clips') and record.get('source_id') and (DATA/(str(record.get('source_id'))+'.mp4')).is_file()]
+        return sorted(records,key=lambda record:(DATA/(record['job']+'.state.json')).stat().st_mtime if (DATA/(record['job']+'.state.json')).exists() else 0,reverse=True)
+
+    @app.get('/highlight-thumbnail/{job}/{index}')
+    def highlight_thumbnail(job:str,index:int):
+        if not job.isalnum():raise HTTPException(404,'Highlight not found.')
+        record=state.get(job,{})
+        clips=record.get('clips') or []
+        if record.get('status')!='done' or not 0<=index<len(clips):raise HTTPException(404,'Highlight not found.')
+        p=source_path(str(record.get('source_id','')))
+        try:
+            start=float(clips[index]['start']);end=float(clips[index]['end'])
+            if not (math.isfinite(start) and math.isfinite(end) and 0<=start<end):raise ValueError()
+        except (KeyError,TypeError,ValueError,OverflowError):raise HTTPException(400,'Invalid highlight time.')
+        folder=DATA/(job+'-highlight-thumbnails');folder.mkdir(exist_ok=True)
+        output=folder/(str(index)+'.jpg')
+        if not output.is_file():
+            temp=folder/(str(index)+'-'+uuid.uuid4().hex+'.jpg')
+            try:
+                subprocess.run(['ffmpeg','-y','-v','error','-ss',str(start+min(2,(end-start)/2)),'-i',str(p),'-frames:v','1','-vf','scale=320:-2',str(temp)],capture_output=True,check=True,timeout=30)
+                temp.replace(output)
+            except (OSError,subprocess.SubprocessError):
+                temp.unlink(missing_ok=True)
+                raise HTTPException(503,'Preview unavailable.')
+        return FileResponse(output,media_type='image/jpeg',headers={'Cache-Control':'private, max-age=3600'})
 
     @app.post('/highlight-source')
     def highlight_source(body:dict):

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import time
+import threading
 import unittest
 from fastapi import FastAPI, HTTPException
 from reedit import attach
@@ -61,11 +62,75 @@ class SavedClipEdits(unittest.TestCase):
         self.assertEqual(caught.exception.status_code,400)
         self.assertEqual(self.submitted,[])
 
+    def test_reedit_reports_render_progress_before_clip_finishes(self):
+        app=FastAPI(); state={}; started=threading.Event()
+        def save(job,fields):state[job]={**state.get(job,{}),**copy.deepcopy(fields)}
+        def export(settings):
+            state['child']={'status':'running','progress':.5}
+            started.set()
+            return {'job':'child'}
+        attach(app,self.data,state,lambda p:{'w':1280,'h':720,'duration':100},export,save)
+        route=next(r.endpoint for r in app.routes if getattr(r,'path','')=='/clips/reedit')
+        job=route({'file':'a','scope':'one','changes':{}})['job']
+        try:
+            self.assertTrue(started.wait(3))
+            deadline=time.monotonic()+3
+            while state[job]['progress']<.5 and time.monotonic()<deadline:time.sleep(.05)
+            self.assertEqual(state[job]['status'],'running')
+            self.assertAlmostEqual(state[job]['progress'],.5)
+        finally:
+            state['child']={'status':'error','error':'test complete'}
+            deadline=time.monotonic()+3
+            while state[job]['status']=='running' and time.monotonic()<deadline:time.sleep(.05)
+
     def test_missing_source_does_not_download(self):
         (self.data/'asource.mp4').unlink()
         with self.assertRaises(HTTPException) as caught:
             self.endpoints['/clips/{file}/edit']('a')
         self.assertEqual(caught.exception.status_code,409)
+        self.assertEqual(self.submitted,[])
+
+    def test_partial_batch_failure_keeps_completed_clip(self):
+        app=FastAPI();state={};submitted=[]
+        def save(job,fields):state[job]={**state.get(job,{}),**copy.deepcopy(fields)}
+        def export(settings):
+            submitted.append(settings);child='partial'+str(len(submitted))
+            state[child]=({'status':'done','file':child,'srt':None} if len(submitted)==1 else {'status':'error','error':'encoder failed'})
+            return {'job':child}
+        attach(app,self.data,state,lambda p:{'w':1280,'h':720,'duration':100},export,save)
+        route=next(r.endpoint for r in app.routes if getattr(r,'path','')=='/clips/reedit')
+        job=route({'file':'a','files':['a','b'],'changes':{}})['job']
+        deadline=time.monotonic()+3
+        while state[job]['status']=='running' and time.monotonic()<deadline:time.sleep(.01)
+        self.assertEqual(state[job]['status'],'error')
+        self.assertIn('encoder failed',state[job]['error'])
+        self.assertEqual(len(state[job]['clips']),1)
+        self.assertEqual(json.loads((self.data/'a.json').read_text())['superseded_by'],'partial1')
+        self.assertNotIn('superseded_by',json.loads((self.data/'b.json').read_text()))
+
+    def test_restart_reuses_render_committed_before_checkpoint(self):
+        first=json.loads((self.data/'a.json').read_text());second=json.loads((self.data/'b.json').read_text())
+        items=[{'file':name,'settings':{**record['settings'],'id':record['source']}} for name,record in [('a',first),('b',second)]]
+        self.state['recover']={'id':'recover','kind':'reedit','status':'interrupted','clips':[], 'recovery_items':items,'total':2}
+        result={'status':'done','file':'alreadyrendered','srt':None}
+        (self.data/'alreadyrendered.mp4').write_bytes(b'finished')
+        (self.data/'alreadyrendered.json').write_text(json.dumps({'source':'asource','settings':{'_reedit_recovery':'recover:0'},'result':result}))
+        route=self.endpoints['/clips/reedit/{job}/retry']
+        route('recover');self.wait('recover')
+        self.assertEqual(len(self.submitted),1)
+        self.assertEqual(self.submitted[0]['id'],'bsource')
+        self.assertEqual(self.state['recover']['clips'][0]['file'],'alreadyrendered')
+        self.assertEqual(json.loads((self.data/'a.json').read_text())['superseded_by'],'alreadyrendered')
+
+    def test_retry_refuses_to_replace_newer_edit(self):
+        old=json.loads((self.data/'a.json').read_text());old['superseded_by']='newer'
+        (self.data/'a.json').write_text(json.dumps(old))
+        self.state['recover']={'id':'recover','kind':'reedit','status':'interrupted','clips':[], 'recovery_items':[{'file':'a','settings':old['settings']}],'total':1}
+        self.endpoints['/clips/reedit/{job}/retry']('recover')
+        deadline=time.monotonic()+3
+        while self.state['recover']['status']=='running' and time.monotonic()<deadline:time.sleep(.01)
+        self.assertEqual(self.state['recover']['status'],'error')
+        self.assertIn('changed',self.state['recover']['error'])
         self.assertEqual(self.submitted,[])
 
     def test_all_layouts_have_bounded_geometry_and_safe_text(self):

@@ -60,6 +60,23 @@ def clean_title(title):
         keep.append(ch if ch.isprintable() else ' ')
     return ' '.join(''.join(keep).split())[:120]
 
+def recorder_command(url):
+    """Bounded retries for stream discovery, playlist opening, and segments."""
+    return [sys.executable,'-m','streamlink','--loglevel','warning','--retry-streams','2',
+            '--retry-max','3','--retry-open','3','--stream-segment-attempts','5',
+            '--hls-playlist-reload-attempts','5','--stdout',url,'best']
+
+def recorder_error(log):
+    """Describe a failure without exposing temporary signed playback URLs."""
+    message=str(log or '').lower()
+    if any(word in message for word in ('timeout','timed out','timedout')):
+        return 'Live stream connection timed out after retries. Check your connection and try starting again; previously saved clips are safe.'
+    if any(word in message for word in ('403','forbidden','unauthorized','401')):
+        return 'The stream provider denied playback. Check that the stream is public and available on this network, then try again.'
+    if any(word in message for word in ('no playable streams','no streams found','offline')):
+        return 'No playable live stream was found. Check the link and confirm the stream is live.'
+    return 'Could not read the live stream. Check the link, confirm it is live, and try again.'
+
 
 def hype_percent(msgs30, baseline_bucket, history_buckets=30):
     """0-100 chat 'hype' from the messages of the last ~30 s.
@@ -86,13 +103,18 @@ class LiveSession:
         self.creator = None          # set when the creator watcher started this session
         self.auto = False            # unattended: capped length, disk guard, recording deleted at the end
         self.max_seconds = None
+        self.auto_highlights = False
+        self.highlight_selector = None
+        self._highlight_attempts = 0
+        self._highlight_next_attempt = 65.0
         self.counts = collections.Counter()
         self.stop_ev = threading.Event()
         self.t0 = None
         self.proc = None
         self.lock = threading.Lock()
         self.state = {'id': self.id, 'status': 'starting', 'stage': 'Starting the recorder', 'platform': self.kind, 'target': self.ref,
-                      'clips': [], 'chat_now': 0, 'hist_n': 0, 'msgs30': 0, 'hype': 0, 'hype_label': 'quiet', 'title': '', 'baseline': 0.0, 'spikes': 0, 'elapsed': 0, 'chat': 'connecting', 'pending': 0, 'error': None}
+                      'clips': [], 'chat_now': 0, 'hist_n': 0, 'msgs30': 0, 'hype': 0, 'hype_label': 'quiet', 'title': '', 'baseline': 0.0, 'spikes': 0, 'elapsed': 0, 'chat': 'connecting', 'pending': 0, 'error': None,
+                      'highlights': {'status':'idle','stage':'','completed':0,'target':4}}
 
     # ---- helpers
     def _set(self, **kw):
@@ -145,7 +167,6 @@ class LiveSession:
 
     # ---- clips
     def _cut(self, start, dur, why, chat_feature):
-        self._set(pending=self.state['pending'] + 1)
         try:
             clip = self.render(self, max(0.0, start), dur, why, chat_feature)
             if clip:
@@ -155,12 +176,83 @@ class LiveSession:
             with self.lock:
                 self.state['clips'].append({'error': str(e)[-200:], 'title': 'Clip failed', 'why': why})
         finally:
-            self._set(pending=max(0, self.state['pending'] - 1))
+            with self.lock:self.state['pending']=max(0,self.state['pending']-1)
+
+    def _schedule_cut(self,start,dur,why,chat_feature,delay=0):
+        # Reserve before starting the thread/timer so Stop and cleanup cannot
+        # miss work that has been requested but has not started running yet.
+        with self.lock:self.state['pending']+=1
+        try:
+            if delay:
+                worker=threading.Timer(delay,self._cut,args=(start,dur,why,chat_feature));worker.daemon=True
+            else:worker=threading.Thread(target=self._cut,args=(start,dur,why,chat_feature),daemon=True)
+            worker.start()
+        except Exception:
+            with self.lock:self.state['pending']-=1
+            raise
 
     def clip_now(self, seconds=30):
-        if not self.t0:
-            raise RuntimeError('Recording has not started yet.')
-        threading.Thread(target=self._cut, args=(self.now() - seconds, seconds, 'You pressed Clip now', None), daemon=True).start()
+        if not self.t0 or self.stop_ev.is_set() or self.state['status']!='recording':
+            raise RuntimeError('Recording is not active yet or has already stopped.')
+        available=self.now()
+        if available<5:raise RuntimeError('Wait until at least 5 seconds have been recorded.')
+        duration=min(float(seconds),available)
+        self._schedule_cut(available-duration,duration,'You pressed Clip now',None)
+        return duration
+
+    def find_highlights(self,select):
+        """Select up to four non-overlapping moments from recorded footage."""
+        if not self.t0 or not self.rec.is_file():raise RuntimeError('The live recording is not available.')
+        with self.lock:
+            if self.state['highlights']['status']=='running':raise RuntimeError('Highlights are already being created.')
+            elapsed=self.now() if self.state['status']=='recording' else self.state.get('elapsed',0)
+            if elapsed<65:raise RuntimeError('Record at least 65 seconds before finding four highlights.')
+            # Leave a small tail out: the current stream segment may still be arriving.
+            duration=max(0,float(elapsed)-3)
+            self.state['pending']+=1
+            self.state['highlights']={'status':'running','stage':'Scanning recorded video and audio','completed':0,'target':4}
+        def work():
+            made=0;errors=[]
+            try:
+                candidates=select(self.rec,duration)
+                if not candidates:raise RuntimeError('No suitable moments found in the recorded video.')
+                for index,candidate in enumerate(candidates[:4]):
+                    self._set(highlights={'status':'running','stage':f'Creating highlight {index+1} of {min(4,len(candidates))}','completed':made,'target':4})
+                    try:
+                        clip=self.render(self,float(candidate['start']),float(candidate['end'])-float(candidate['start']),
+                                         f"Activity highlight {index+1}: {candidate.get('reason','recorded stream activity')}",None)
+                        if not clip or not clip.get('file'):raise RuntimeError('No clip was produced.')
+                        clip['highlight_rank']=index+1
+                        with self.lock:self.state['clips'].append(clip)
+                        made+=1
+                    except Exception as e:errors.append(str(e)[-160:])
+                if not made:raise RuntimeError(errors[0] if errors else 'Could not create highlights.')
+                message=f'{made} highlight(s) ready' + (f'; {len(errors)} failed' if errors else '')
+                self._set(highlights={'status':'done','stage':message,'completed':made,'target':4,'errors':errors})
+            except Exception as e:
+                self._set(highlights={'status':'error','stage':str(e)[-250:],'completed':made,'target':4})
+            finally:
+                with self.lock:self.state['pending']=max(0,self.state['pending']-1)
+        try:threading.Thread(target=work,daemon=True).start()
+        except Exception:
+            with self.lock:
+                self.state['pending']-=1;self.state['highlights']={'status':'error','stage':'Could not start highlight scan','completed':0,'target':4}
+            raise
+        return {'target':4,'recorded_seconds':round(duration,1)}
+
+    def maybe_start_highlights(self):
+        """Start the automatic scan once; retry bounded failures without duplicating clips."""
+        if not self.auto_highlights or not self.highlight_selector or self.stop_ev.is_set():return
+        with self.lock:
+            current=self.state['highlights']
+            if current['status'] not in ('idle','error') or current.get('completed',0) or self._highlight_attempts>=3:return
+            if self.now()<self._highlight_next_attempt:return
+            self._highlight_attempts+=1
+            self.state['highlight_attempts']=self._highlight_attempts
+            self._highlight_next_attempt=self.now()+20
+        try:self.find_highlights(self.highlight_selector)
+        except RuntimeError as error:
+            self._set(highlights={'status':'error','stage':str(error),'completed':0,'target':4})
 
     def _fetch_title(self):
         """Stream title (Twitch via Streamlink metadata, YouTube via yt-dlp) for the optional 'hook from the stream title'."""
@@ -181,7 +273,7 @@ class LiveSession:
         self.stop_ev.set()
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
-        self._set(status='stopped', stage='Stopped. Clips already made stay in My clips.')
+        self._set(status='stopped',elapsed=int(self.now()),stage='Stopped. Clips already made stay in My clips.')
 
     # ---- main loop
     def start(self):
@@ -189,14 +281,15 @@ class LiveSession:
 
     def _run(self):
         try:
-            log = open(self.dir / 'streamlink.log', 'wb')
-            self.proc = subprocess.Popen([sys.executable, '-m', 'streamlink', '--loglevel', 'warning', '--stdout', self.url, 'best'],
-                                         stdout=open(self.rec, 'wb'), stderr=log)
+            # Popen duplicates the handles for the child; close our copies so
+            # Windows can release the recording and log after the child exits.
+            with open(self.dir/'streamlink.log','wb') as log, open(self.rec,'wb') as recording:
+                self.proc = subprocess.Popen(recorder_command(self.url),stdout=recording,stderr=log)
             deadline = time.time() + 90
             while self.t0 is None:
+                if self.stop_ev.is_set():return
                 if self.proc.poll() is not None:
-                    tail = (self.dir / 'streamlink.log').read_text(errors='ignore')[-300:] if (self.dir / 'streamlink.log').exists() else ''
-                    raise RuntimeError('The stream is offline or could not be opened. ' + tail.strip().replace('\n', ' '))
+                    raise RuntimeError(recorder_error(self._recorder_log()))
                 if self.rec.exists() and self.rec.stat().st_size > 0:
                     self.t0 = time.time()
                 elif time.time() > deadline:
@@ -221,6 +314,7 @@ class LiveSession:
                 m30 = sum(self.counts.get(b, 0) for b in (cur - 2, cur - 1, cur))
                 hype = hype_percent(m30, self.state['baseline'], self.state['hist_n'])
                 self._set(elapsed=int(self.now()), chat_now=self.counts.get(done_bucket + 1, 0), msgs30=m30, hype=hype, hype_label=hype_label(hype))
+                self.maybe_start_highlights()
                 if done_bucket == seen:
                     continue
                 seen = done_bucket
@@ -237,18 +331,29 @@ class LiveSession:
                     last_clip = at
                     feature = min(1.0, c / (max(mu, 1.0) * 6.0))
                     self._set(spikes=self.state['spikes'] + 1)
+                    # Four-highlight mode tracks chat without producing extra clips.
+                    if self.auto_highlights:continue
                     why = f'Chat spike: {c} msgs/10s vs {mu:.0f} normal'
-                    threading.Timer(self.after + 4, lambda a=at, w=why, f=feature: self._cut(a - self.before, self.before + self.after, w, f)).start()
+                    self._schedule_cut(at-self.before,self.before+self.after,why,feature,delay=self.after+4)
             if not self.stop_ev.is_set() and self.state['status'] != 'error':
-                self._set(status='ended', stage=self.state['stage'] if self.auto and self.max_seconds and self.now() > self.max_seconds else 'The stream ended.')
+                if self.proc.poll() not in (None,0) and not (self.auto and self.max_seconds and self.now()>self.max_seconds):
+                    self._set(status='error',error=recorder_error(self._recorder_log()),stage='Recording interrupted')
+                else:self._set(status='ended', stage=self.state['stage'] if self.auto and self.max_seconds and self.now() > self.max_seconds else 'The stream ended.')
         except Exception as e:
-            self._set(status='error', error=str(e)[-300:], stage='Could not start')
+            self._set(status='error', error=recorder_error(e), stage='Could not start')
         finally:
             self.stop_ev.set()
             if self.proc and self.proc.poll() is None:
                 self.proc.terminate()
             if self.auto:
                 threading.Thread(target=self._cleanup_recording, daemon=True).start()
+
+    def _recorder_log(self):
+        try:
+            with (self.dir/'streamlink.log').open('rb') as log:
+                log.seek(0,os.SEEK_END);log.seek(max(0,log.tell()-65536))
+                return log.read().decode('utf-8','replace')
+        except OSError:return ''
 
     def _cleanup_recording(self):
         """Unattended sessions delete their big recording once the last clip is cut (the clips stay in My clips)."""

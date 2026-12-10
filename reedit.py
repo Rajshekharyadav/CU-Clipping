@@ -127,8 +127,10 @@ def attach(app,data,state,probe,export,save):
         file=latest_file(data,file);record=read_record(data,file);settings=record['settings'];source=record['source']
         if not source.isalnum() or not (data/(source+'.mp4')).exists():
             raise HTTPException(409,'Original source is unavailable. Restore it to edit this clip without downloading again.')
+        try: source_info=probe(data/(source+'.mp4'))
+        except FileNotFoundError: raise HTTPException(503,'FFmpeg/ffprobe is missing. Install FFmpeg and restart CU Clipping.')
         return {'file':file,'settings':{**settings,'words':saved_words(data,file,record)},
-                'source':{'id':source,**probe(data/(source+'.mp4'))},'video_clips':len(video_files(file,record)),**metadata(file,record)}
+                'source':{'id':source,**source_info},'video_clips':len(video_files(file,record)),**metadata(file,record)}
 
     @app.post('/clips/reedit')
     def apply(body:dict):
@@ -192,21 +194,69 @@ def attach(app,data,state,probe,export,save):
             prepared.append((file,record,settings))
         job=uuid.uuid4().hex
         save(job,{'id':job,'kind':'reedit','status':'running','stage':'Applying saved edits','progress':0,'clips':[],
-                  'reused':{'download':True,'highlights':True,'transcript':True},'total':len(prepared)})
+                  'reused':{'download':True,'highlights':True,'transcript':True},'total':len(prepared),
+                  'recovery_items':[{'file':file,'settings':settings} for file,_,settings in prepared]})
+        start_reedit(job)
+        return {'job':job,'clips':len(prepared)}
+
+    recovery_lock=threading.Lock()
+    active_recoveries=set()
+
+    def start_reedit(job,retry=False):
+        with recovery_lock:
+            if job in active_recoveries:raise HTTPException(409,'This export is already running.')
+            if retry:
+                if state[job].get('status') not in ('error','interrupted'):raise HTTPException(409,'This export is not waiting for retry.')
+                save(job,{'status':'running','stage':'Resuming remaining clips','error':''})
+            active_recoveries.add(job)
         def work():
-            began=time.monotonic();clips=[]
+            began=time.monotonic();clips=list(state[job].get('clips',[]));items=state[job]['recovery_items']
             try:
-                for i,(file,old,settings) in enumerate(prepared):
-                    child=export(settings)['job']
-                    while state.get(child,{}).get('status')=='running':time.sleep(.2)
-                    result=state[child]
-                    if result['status']!='done':raise RuntimeError(result.get('error','Export failed'))
+                completed={c['previous'] for c in clips}
+                recovered={}
+                if retry:
+                    for path in data.glob('*.json'):
+                        if path.name.endswith(('.state.json','.words.json','.request.json')):continue
+                        try:
+                            record=json.loads(path.read_text(encoding='utf-8'));marker=record.get('settings',{}).get('_reedit_recovery')
+                            if isinstance(marker,str) and marker.startswith(job+':') and record.get('result',{}).get('status')=='done' and (data/(path.stem+'.mp4')).is_file():
+                                recovered[marker]=(path.stem,record['result'])
+                        except (OSError,ValueError,AttributeError):pass
+                for i,item in enumerate(items):
+                    file=item['file'];settings=item['settings']
+                    if file in completed:continue
+                    old=read_record(data,file)
+                    # A crash can occur after the render was committed but before
+                    # its parent checkpoint. Find that exact completed render.
+                    child,result=recovered.get(f'{job}:{i}',(None,None))
+                    newer=old.get('superseded_by')
+                    if newer and newer!=child:raise RuntimeError('A clip was changed after this export stopped. Open it again before retrying.')
+                    if child is None:
+                        child=export({**settings,'_reedit_recovery':f'{job}:{i}'})['job']
+                        while state.get(child,{}).get('status')=='running':
+                            child_state=state.get(child,{})
+                            part=child_state.get('progress')
+                            if isinstance(part,(int,float)) and math.isfinite(part):
+                                state[job].update(progress=(i+max(0,min(.99,part)))/len(items),stage=f'Rendering clip {i+1}/{len(items)}')
+                            else:
+                                state[job].update(stage=f'Preparing clip {i+1}/{len(items)}')
+                            time.sleep(.2)
+                        result=state[child]
+                        if result['status']!='done':raise RuntimeError(result.get('error','Export failed'))
                     old['superseded_by']=child
                     path=data/(file+'.json');temp=path.with_suffix('.json.tmp')
                     temp.write_text(json.dumps(old,ensure_ascii=False,indent=2),encoding='utf-8');temp.replace(path)
                     clips.append({'file':child,'previous':file,'was':ancestors(data,file),'title':settings.get('title','Edited clip'),'srt':result.get('srt')})
-                    save(job,{'clips':clips,'progress':(i+1)/len(prepared),'stage':f'Updated {i+1}/{len(prepared)}'})
+                    save(job,{'clips':clips,'progress':(i+1)/len(items),'stage':f'Updated {i+1}/{len(items)}'})
                 save(job,{'status':'done','stage':'Edits applied','elapsed_seconds':round(time.monotonic()-began,2)})
             except Exception as error:save(job,{'status':'error','error':str(error)[-600:]})
+            finally:
+                with recovery_lock:active_recoveries.discard(job)
         threading.Thread(target=work,daemon=True).start()
-        return {'job':job,'clips':len(prepared)}
+
+    @app.post('/clips/reedit/{job}/retry')
+    def retry_reedit(job:str):
+        record=state.get(job,{})
+        if record.get('kind')!='reedit' or not record.get('recovery_items'):raise HTTPException(404,'Recoverable export not found.')
+        start_reedit(job,retry=True)
+        return {'job':job}

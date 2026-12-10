@@ -3,6 +3,34 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 import captions
 
+class WhisperAudio(unittest.TestCase):
+    def test_pcm_is_passed_as_normalized_samples(self):
+        import tempfile, wave
+        import numpy as np
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'audio.wav'
+            with wave.open(str(path),'wb') as audio:
+                audio.setnchannels(1);audio.setsampwidth(2);audio.setframerate(16000)
+                audio.writeframes(np.array([-32768,0,16384,32767],dtype='<i2').tobytes())
+            np.testing.assert_allclose(captions._whisper_audio(path),[-1,0,.5,32767/32768])
+
+    def test_transcription_passes_samples_to_whisper(self):
+        import tempfile, wave
+        from unittest.mock import patch
+        import numpy as np
+        class Model:
+            def transcribe(self, audio, **kwargs):
+                assert isinstance(audio,np.ndarray)
+                return [],type('Info',(),{'language':'en'})()
+        def make_audio(cmd, **kwargs):
+            with wave.open(cmd[-1],'wb') as audio:
+                audio.setnchannels(1);audio.setsampwidth(2);audio.setframerate(16000)
+                audio.writeframes(np.zeros(16000,dtype='<i2').tobytes())
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(captions,'_ct2_available',return_value=True), patch.object(captions,'_load',return_value=Model()), patch.object(captions.subprocess,'run',side_effect=make_audio), patch.dict(captions.MODELS,{},clear=True):
+                result=captions.transcribe(Path(folder)/'source.mp4',0,1,Path(folder),model='test-model')
+            self.assertEqual(result['language'],'en')
+
 def words(text,step=.45):
     return [{'start':.3+i*step,'end':.7+i*step,'text':w} for i,w in enumerate(text.split())]
 

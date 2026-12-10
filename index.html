@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="dark">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>CU Clipping · AI Video Clip Studio</title>
   <meta name="description" content="CU Clipping Studio - Free, Local AI Video Clip Engine. Turn long YouTube, Twitch and Kick videos into viral 9:16 vertical clips with animated captions, facecam framing, and AI highlight detection.">
@@ -24,9 +24,12 @@
     </a>
 
     <div class="nav-label">STUDIO</div>
-    <button class="nav" id="nav-home" type="button">⌂ &nbsp; Home</button>
-    <button class="nav active" data-view="editor" type="button">◫ &nbsp; Create clips</button>
-    <button class="nav" data-view="library" type="button">▦ &nbsp; My clips <span id="library-count">0</span></button>
+    <button class="nav" id="nav-home" type="button">Home</button>
+    <button class="nav active" data-view="editor" type="button">Create</button>
+    <button class="nav" data-view="library" type="button">My clips <span id="library-count">0</span></button>
+    <button class="nav" id="nav-live" type="button">Live</button>
+    <button class="nav" id="nav-queue" type="button">Batch</button>
+    <a class="nav" href="/assets/../docs/guide/guide.html" id="nav-guide" hidden>↗ &nbsp; Tutorials</a>
 
     <div class="side-note">
       <span class="pulse-dot"></span> LOCAL AI ENGINE
@@ -46,7 +49,7 @@
   </aside>
 
   <main>
-    <header>
+    <header class="studio-header">
       <div class="eyebrow">✦ AI VIDEO CLIPPING WORKSPACE</div>
       <div class="top">
         <h1>Long video. <em>Viral moments.</em></h1>
@@ -88,17 +91,24 @@
       <div class="step-panel" data-step-panel="1">
       <!-- Step 01: Bring your video -->
       <section class="panel import-panel" id="step-import">
-        <div class="section-head">
-          <h2><span class="step">01</span> Bring your video</h2>
-          <label class="upload">↑ Upload video<input id="file" type="file" accept="video/*" hidden></label>
+        <div class="import-heading">
+          <span class="import-badge"><span aria-hidden="true">✦</span> AI CLIPPING ENGINE</span>
+          <h2>Bring your video. <em>Find the moments.</em></h2>
+          <p>Paste a video link or upload a file to get started.</p>
         </div>
-        <div class="url-row">
-          <input id="url" type="url" placeholder="Paste a YouTube, Twitch or Kick replay link">
-          <button class="secondary" id="link">Get preview ↗</button>
-          <button class="primary make" id="make">⚡ Make AI clips</button>
+        <div class="import-entry">
+          <div class="url-row">
+            <span class="import-link-icon" aria-hidden="true">↗</span>
+            <input id="url" type="url" aria-label="Video link" placeholder="Paste a YouTube, Twitch or Kick link">
+            <button class="primary make" id="make" type="button">Get clips <span aria-hidden="true">→</span></button>
+          </div>
+          <div class="import-actions">
+            <label class="upload">↑ &nbsp; Upload local file<input id="file" type="file" accept="video/*" hidden></label>
+            <button class="secondary" id="link" type="button">◫ &nbsp; Get preview</button>
+          </div>
         </div>
         <div class="make-row">
-          <span class="muted">One-click magic: download → AI scores viral moments → captioned 9:16 clips using your settings below.</span>
+          <span class="muted">We’ll find moments, frame your video and add captions using your settings.</span>
         </div>
         <div id="make-results" hidden>
           <div class="progress-track"><div id="make-progress"></div></div>
@@ -108,16 +118,17 @@
         <div class="import-note" id="link-status" role="status">Frames arrive first. Select your areas while the full source downloads.</div>
         <div class="progress-track" hidden id="progress-wrap"><div id="progress"></div></div>
         <div id="frames" class="frames"></div>
-        <label class="toggle" style="margin-top:12px"><input id="auto-analyze" type="checkbox" checked> Find highlights automatically when the source is ready</label>
+        <label class="toggle import-auto"><input id="auto-analyze" type="checkbox" checked> Find highlights automatically when the source is ready</label>
       </section>
 
       <!-- Power Tools Switcher (Keeps workflow clean & uncluttered) -->
+      <div class="modes-heading"><div><span>YOUR WORKFLOW</span><h3>More ways to create</h3></div><small>Choose a mode to get started</small></div>
       <div class="power-tabs" role="tablist" aria-label="Additional clipping modes">
-        <button class="power-tab active" data-power="none" type="button">⚡ Standard Flow</button>
-        <button class="power-tab" data-power="queue-panel" type="button">📋 Batch Queue</button>
-        <button class="power-tab" data-power="ai-panel" type="button">🤖 Long Stream AI</button>
-        <button class="power-tab" data-power="creators-panel" type="button">👥 Auto-Clip Creators</button>
-        <button class="power-tab" data-power="live-panel" type="button">🔴 Live Clipping</button>
+        <button class="power-tab active" data-power="none" type="button">✦ &nbsp; Standard</button>
+        <button class="power-tab" data-power="queue-panel" type="button">▤ &nbsp; Batch queue</button>
+        <button class="power-tab" data-power="ai-panel" type="button">◈ &nbsp; Long stream AI</button>
+        <button class="power-tab" data-power="creators-panel" type="button">♙ &nbsp; Creators</button>
+        <button class="power-tab" data-power="live-panel" type="button">◉ &nbsp; Live clipping</button>
       </div>
 
       <details class="panel power-panel" id="queue-panel" open hidden>
@@ -178,13 +189,13 @@
           <input id="live-url" type="text" placeholder="Twitch channel link or YouTube Live link">
           <button class="primary" id="live-start">● Start live clipping</button>
         </div>
-        <div class="import-note">Records the stream, watches chat speed and cuts a clip around every chat spike (starting ~24 s before it). Uses your layout, facecam boxes, caption style and language below.</div>
+        <div class="import-note">Paste a live link and start. After about a minute, four highlights are selected and saved automatically. Fast mode skips captions; you can add them later. Scores are estimates.</div>
         <div id="live-box" hidden>
           <div class="live-stats" id="live-stats"></div>
           <div class="live-actions">
-            <button class="secondary" id="live-now">✂ Clip the last 30 s now</button>
             <button class="secondary" id="live-stop">■ Stop</button>
           </div>
+          <div class="import-note" id="live-highlight-status" role="status">Four highlights will start automatically after about a minute.</div>
           <div id="live-grid" class="make-grid"></div>
         </div>
       </section>
@@ -280,36 +291,40 @@
       <!-- Step 03: Frame your moment -->
       <section class="panel" id="step-frame">
         <div class="section-head">
-          <h2><span class="step">03</span> Frame your moment <span class="pill">APPLIES TO ALL 4+ CLIPS</span></h2>
+          <h2><span class="step">03</span> Frame your moment</h2>
           <span class="pill" id="source-mode">NO SOURCE YET</span>
         </div>
-        <div class="candidate-row">
-          <select id="recent"><option>No highlights yet</option></select>
-          <button id="import">Open highlight</button>
-        </div>
+        <p class="frame-intro">Choose a moment, then draw boxes around the parts you want to keep. See the result in the preview.</p>
+        <div class="frame-guide" aria-label="Framing steps"><span><b>1</b> Choose a moment</span><span><b>2</b> Select an area</span><span><b>3</b> Check your preview</span></div>
+        <div class="highlight-heading"><div><b>Choose a moment</b><small id="highlight-count">Import a video to find highlights.</small></div></div>
+        <select id="recent" hidden aria-label="Selected highlight"><option value="">No highlights yet</option></select>
+        <div id="highlight-cards" class="highlight-cards" aria-label="Available video highlights"><p class="highlight-empty">Your video moments will appear here after analysis.</p></div>
+        <button id="import" type="button" hidden disabled>Open highlight</button>
+        <p id="frame-feedback" class="frame-feedback" role="status" aria-live="polite">Open a highlight or an existing clip to start framing.</p>
         <div class="workspace">
           <div class="source-side">
             <div class="toolbar">
-              <button id="cam" class="active">▣ Facecam area</button>
-              <button id="game">▣ Gameplay area</button>
-              <button id="save">Save layout</button>
-              <button id="load">Load layout</button>
+              <button id="cam" class="active" type="button" aria-pressed="true">① Facecam</button>
+              <button id="game" type="button" aria-pressed="false">② Gameplay</button>
+              <button id="save" type="button">Save layout</button>
+              <button id="load" type="button">Load layout</button>
             </div>
+            <p id="frame-instruction" class="frame-instruction">Select <b>Facecam</b>, then drag on the video frame to draw a box around the speaker.</p>
             <div class="canvas-wrap">
-              <canvas id="source" width="960" height="540"></canvas>
+              <canvas id="source" width="960" height="540" aria-label="Video frame. Drag to select the facecam or gameplay area."></canvas>
               <div id="empty-source">Your preview frames appear here.<small>Draw the facecam and gameplay boxes directly on a frame.</small></div>
             </div>
             <video id="video" controls preload="metadata"></video>
             <div class="range-row">
-              <label>Start / sec<input id="start" type="number" value="0" min="0" step=".1"></label>
-              <label>End / sec<input id="end" type="number" value="30" min="0" step=".1"></label>
+              <label>Clip starts (seconds)<input id="start" type="number" value="0" min="0" step=".1"></label>
+              <label>Clip ends (seconds)<input id="end" type="number" value="30" min="0" step=".1"></label>
               <label id="height-control">Face size <span id="height-value">32%</span><input id="top" type="range" min="20" max="50" value="32"></label>
             </div>
           </div>
           <aside class="preview-side">
-            <div class="eyebrow">YOUR VERTICAL CUT</div>
+            <div class="eyebrow">YOUR CLIP PREVIEW</div>
             <canvas id="preview" width="540" height="960"></canvas>
-            <small>Layout + caption style preview</small>
+            <small>Your selected areas and caption style appear here.</small>
             <label class="toggle"><input id="safe-zones" type="checkbox"> Show platform safe zones</label>
           </aside>
         </div>
@@ -486,8 +501,8 @@
         <h3 style="margin-top:18px">Speaker position &amp; shape · 11 layouts</h3>
         <div id="edit-layouts" class="layout-grid"></div>
         <label>Speaker size<input id="edit-top" type="range" min="20" max="50" value="32"></label>
-        <p class="muted">Reuse the saved video, selected moments and subtitle timings. Only the final MP4 is exported again. <b>To cut the clip shorter</b> (for example to remove a spoken part), change <b>Start / End</b> above and press <b>Only this clip</b>; the subtitles move with the cut.</p>
-        <div class="controls" style="margin-top:14px">
+        <p class="muted">Your saved source and captions will be reused when you export.</p>
+        <div class="controls" hidden>
           <button class="primary" id="apply-video">Apply to all clips of this video</button>
           <button class="secondary" id="apply-one">Only this clip</button>
           <button id="download-bundle">Download video’s clips ZIP</button>
@@ -497,12 +512,18 @@
 
       <section class="export-bar">
         <div>
-          <b id="status" role="status">Ready to export your 4+ clips.</b>
-          <p id="detail">All framing, caption &amp; style edits apply to every clip and save to My clips.</p>
+          <b id="status" role="status">Ready to export.</b>
+          <p id="detail" hidden></p>
         </div>
-        <button class="primary make" id="export-all-4" type="button">⚡ Generate &amp; Export 4+ Clips</button>
-        <button id="batch" title="Export already-analyzed highlights">Export highlights</button>
-        <button class="secondary" id="export">Export single clip ↗</button>
+        <button class="primary make" id="export-all" type="button">Export all clips</button>
+        <button class="secondary" id="export-current" type="button">Export only this clip</button>
+        <button id="export-all-4" type="button" hidden>Generate all</button>
+        <button id="batch" type="button" hidden>Export highlights</button>
+        <button id="export" type="button" hidden>Export single</button>
+        <div class="export-progress" id="export-progress-wrap" hidden>
+          <div class="export-progress-heading"><label for="export-progress" id="export-progress-label">Preparing export…</label><output id="export-progress-value" for="export-progress"></output></div>
+          <progress id="export-progress" max="100" aria-label="Export progress"></progress>
+        </div>
         <a id="download" class="download" hidden download="cu-clipping-clip.mp4">↓ Download MP4</a>
         <a id="srt" hidden>↓ Subtitles SRT</a>
         <a id="vtt" hidden>↓ WebVTT</a>
@@ -510,10 +531,10 @@
 
       <section class="panel" id="step4-results" hidden>
         <div class="section-head">
-          <h2>🎉 Your 4+ Clips are Ready</h2>
-          <button class="secondary" id="step4-open-library" type="button">Open My clips library →</button>
+          <h2>Your clips</h2>
+          <button class="secondary" id="step4-open-library" type="button" hidden>Open My clips library →</button>
         </div>
-        <div class="progress-track"><div id="step4-progress"></div></div>
+        <div class="progress-track" hidden><div id="step4-progress"></div></div>
         <b id="step4-status"></b>
         <div id="step4-grid" class="make-grid"></div>
       </section>
@@ -531,6 +552,8 @@
         <button id="refresh-library">Refresh library</button>
       </section>
       <p class="muted">Finished exports stay in the studio's data folder. Download an MP4 to keep or share it.</p>
+      <label class="library-search">Search your clips <input id="library-search" type="search" placeholder="Search clip titles…" aria-label="Search clips"></label>
+      <p id="library-search-empty" class="muted" hidden>No clips match your search.</p>
       <div id="library" class="library-grid"></div>
     </section>
 
@@ -540,8 +563,8 @@
     </footer>
   </main>
 
-  <script src="/assets/app.js?v=20261206-light3"></script>
-  <script src="/assets/extras.js?v=20261206-vizard"></script>
+  <script src="/assets/app.js?v=20261210-liveauto"></script>
+  <script src="/assets/extras.js?v=20261210-liveauto"></script>
   <script src="/assets/transcripts.js?v=20261206-vizard"></script>
   <script src="/assets/vision.js?v=20261206-vizard"></script>
   <script src="/assets/report.js?v=20261206-vizard"></script>
